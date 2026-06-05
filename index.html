@@ -1,0 +1,1147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>投石问喜 🎯</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    overflow: hidden;
+    background: #1a1a2e;
+    font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+  }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; top: 16px; left: 16px; right: 16px;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    pointer-events: none; z-index: 10;
+  }
+  .hud-panel {
+    background: rgba(0,0,0,0.55);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-radius: 14px;
+    padding: 10px 18px;
+    color: #fff;
+    display: flex; align-items: center; gap: 10px;
+  }
+  #btn-reset {
+    pointer-events: auto;
+    background: rgba(255,255,255,0.15);
+    border: 1px solid rgba(255,255,255,0.25);
+    color: #fff;
+    padding: 9px 20px;
+    border-radius: 22px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: all 0.2s;
+    font-family: inherit;
+  }
+  #btn-reset:hover {
+    background: rgba(255,255,255,0.25);
+    transform: scale(1.04);
+  }
+  #btn-reset:active { transform: scale(0.95); }
+
+  #collected-bar {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;
+    pointer-events: none; z-index: 10; max-width: 85vw;
+  }
+  .collected-tag {
+    background: linear-gradient(135deg, #f9a825, #f57f17);
+    color: #fff;
+    padding: 6px 16px;
+    border-radius: 20px;
+    font-size: 16px;
+    font-weight: 600;
+    box-shadow: 0 3px 12px rgba(249,168,37,0.4);
+    animation: tagPop 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  }
+  @keyframes tagPop {
+    0% { transform: scale(0); opacity: 0; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div style="flex:1;"></div>
+  <button id="btn-reset" onclick="resetGame()">🔄 再来一局</button>
+</div>
+
+<div id="collected-bar"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<script>
+// ============================================================
+//  投石问喜
+//  弹弓投石砸箱子，收获正向词汇！
+// ============================================================
+
+const { Engine, World, Bodies, Body, Events, Composite } = Matter;
+
+// ==================== 配置 ====================
+const POSITIVE_WORDS = [
+  '开心','幸福','快乐','健康','平安','幸运','美好','甜蜜',
+  '温暖','成功','自信','勇气','智慧','善良','友爱','自由',
+  '梦想','希望','感恩','如意','顺利','美满','精彩','辉煌'
+];
+
+const BOX_COLORS = ['#E8B86D','#CF9F5A','#DDB078','#C4954A','#E0B880','#D4A56A'];
+
+const CONFIG = {
+  LAUNCH_POWER: 0.65,       // 发射力度系数（拖拽距离 × 此系数 = 速度）
+  BREAK_THRESHOLD: 5.0,     // 碰撞速度阈值（低于此速度不碎）
+  GRAVITY_Y: 5,             // 重力（值越小弧线越平、射程越远）
+  GRAVITY_SCALE: 0.001,
+};
+
+const MAX_DRAG = 130;          // 最大拖拽距离
+const GRID_COLS = 5;
+const GRID_ROWS = 5;
+const BOX_COUNT = 5;           // 每次随机5个箱子
+
+// ==================== 画布 ====================
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resizeCanvas();
+// 窗口大小变化时不自动重置，用户可点击"再来一局"按钮
+// 如需适配新窗口，请刷新页面
+window.addEventListener('resize', resizeCanvas);
+
+// ==================== 依赖画布大小的坐标计算 ====================
+function getLayout() {
+  const W = canvas.width;
+  const H = canvas.height;
+  const gridW = W * 0.94 - W * 0.48;
+  const gridH = H * 0.68 - H * 0.16;
+  const cellW = gridW / GRID_COLS;
+  const cellH = gridH / GRID_ROWS;
+
+  return {
+    W, H,
+    groundY: H * 0.83,
+    slingX: W * 0.14,
+    slingBaseY: H * 0.65,          // 弹弓底座更高了
+    forkY: 0,
+    forkLeftX: 0, forkRightX: 0,
+    // 5×5 网格 — 箱子悬浮在格子里
+    gridLeft:   W * 0.48,
+    gridRight:  W * 0.94,
+    gridTop:    H * 0.16,
+    gridBottom: H * 0.68,
+    cellW: cellW,
+    cellH: cellH,
+    boxW: cellW - 14,
+    boxH: cellH - 12,
+  };
+}
+
+// ==================== 引擎 ====================
+let engine, ground;
+let stoneBody = null;
+let stoneState = 'ready'; // ready | aiming | flying | landed | gameover
+let dragStart = null;
+let launchVel = null;
+
+let boxDataMap = new Map();       // body.id → { word, color, destroyed }
+let particles = [];              // { body, life, color }
+let floatingWords = [];          // { text, x, y, life, vy }
+let pendingWords = [];
+let pendingTimer = 0;
+let activeMessage = null;        // { text, timer, maxTimer }
+let collectedWords = [];
+let boxesToDestroy = [];         // 延迟销毁队列（避免碰撞回调中直接移除）
+
+let landedFrames = 0;
+let cooldownTimer = 0;
+let stoneTrail = [];
+let frameCount = 0;
+let settleFrames = 0;
+let flyStartFrame = 0;         // 石头发射时的帧数
+
+// ==================== 初始化物理世界 ====================
+function createWorld() {
+  const L = getLayout();
+
+  engine = Engine.create({
+    gravity: { x: 0, y: CONFIG.GRAVITY_Y, scale: CONFIG.GRAVITY_SCALE }
+  });
+
+  // 地面（仅下方——石头落地检测用）
+  ground = Bodies.rectangle(L.W / 2, L.groundY + 60, L.W + 200, 120, {
+    isStatic: true,
+    label: 'ground',
+    render: { fillStyle: '#5D8A3C' },
+    friction: 0.8,
+  });
+
+  // 不再需要平台 — 箱子悬浮在 5×5 网格中
+
+  Composite.add(engine.world, [ground]);
+  setupCollisionHandler();
+}
+
+// ==================== 随机生成箱子（5×5 网格，每格最多一个） ====================
+function createBoxes() {
+  const L = getLayout();
+  boxDataMap = new Map();
+
+  // 5×5 = 25 个格子，每个格子 (col, row)
+  const allCells = [];
+  for (let col = 0; col < GRID_COLS; col++) {
+    for (let row = 0; row < GRID_ROWS; row++) {
+      allCells.push({ col, row });
+    }
+  }
+
+  // 随机选 5 个不重复格子
+  shuffleArray(allCells);
+  const chosen = allCells.slice(0, BOX_COUNT);
+
+  // 随机选 5 个词汇（不重复）
+  const shuffledWords = [...POSITIVE_WORDS];
+  shuffleArray(shuffledWords);
+  const chosenWords = shuffledWords.slice(0, BOX_COUNT);
+
+  const boxes = [];
+  chosen.forEach((cell, i) => {
+    // 箱子放在格子正中心 — 悬浮在空中
+    const cx = L.gridLeft + cell.col * L.cellW + L.cellW / 2;
+    const cy = L.gridTop  + cell.row * L.cellH + L.cellH / 2;
+    const color = BOX_COLORS[i % BOX_COLORS.length];
+
+    const box = Bodies.rectangle(cx, cy, L.boxW, L.boxH, {
+      isStatic: true,
+      label: 'box',
+      friction: 0.6,
+      restitution: 0.1,
+    });
+
+    boxDataMap.set(box.id, {
+      word: chosenWords[i],
+      color: color,
+      destroyed: false,
+    });
+
+    boxes.push(box);
+  });
+
+  Composite.add(engine.world, boxes);
+  return boxes;
+}
+
+// ==================== 创建石头 ====================
+function createStone() {
+  const L = getLayout();
+  const sx = L.slingX;
+  const sy = L.groundY - 240;  // 弹弓高度提升后，石头位置也上移
+
+  if (stoneBody) {
+    Composite.remove(engine.world, stoneBody);
+  }
+
+  stoneBody = Bodies.circle(sx, sy, 18, {
+    label: 'stone',
+    friction: 0.4,
+    restitution: 0.3,
+    density: 0.006,
+  });
+  // 不设为静态，而是动态 + 手动固定位置（避免 setStatic 问题）
+  Body.setVelocity(stoneBody, { x: 0, y: 0 });
+  Composite.add(engine.world, stoneBody);
+
+  stoneState = 'ready';
+  stoneTrail = [];
+  launchVel = null;
+  landedFrames = 0;
+  cooldownTimer = 0;
+}
+
+// ==================== 弹弓交互 ====================
+function getStonePos() {
+  if (!stoneBody) return { x: 0, y: 0 };
+  return { x: stoneBody.position.x, y: stoneBody.position.y };
+}
+
+function getSlingForkPositions() {
+  const L = getLayout();
+  // 弹弓 Y 形分叉，基于弹弓底座高度
+  const baseX = L.slingX;
+  const baseY = L.slingBaseY;
+  const forkTopY = baseY - 85;
+  return {
+    left:  { x: baseX - 14, y: forkTopY },
+    right: { x: baseX + 14, y: forkTopY },
+    center:{ x: baseX,       y: forkTopY },
+  };
+}
+
+function getEventPos(e) {
+  if (e.touches && e.touches.length > 0) {
+    return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  }
+  if (e.changedTouches && e.changedTouches.length > 0) {
+    return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
+  }
+  return { x: e.clientX, y: e.clientY };
+}
+
+function onDown(e) {
+  if (stoneState !== 'ready') return;
+  const pos = getEventPos(e);
+  const stonePos = getStonePos();
+  const dist = Math.hypot(pos.x - stonePos.x, pos.y - stonePos.y);
+
+  // 点击范围：石头周围 50px
+  if (dist < 50) {
+    e.preventDefault();
+    stoneState = 'aiming';
+    dragStart = { x: pos.x, y: pos.y };
+  }
+}
+
+function onMove(e) {
+  if (stoneState !== 'aiming') return;
+  e.preventDefault();
+
+  const pos = getEventPos(e);
+  const forks = getSlingForkPositions();
+  const center = forks.center;
+
+  let dx = pos.x - center.x;
+  let dy = pos.y - center.y;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist > MAX_DRAG) {
+    dx = dx / dist * MAX_DRAG;
+    dy = dy / dist * MAX_DRAG;
+  }
+
+  // 石头位置 = 弹弓中心 + 拖拽偏移
+  Body.setPosition(stoneBody, { x: center.x + dx, y: center.y + dy });
+  Body.setVelocity(stoneBody, { x: 0, y: 0 });
+
+  // 计算发射速度（反向）
+  launchVel = {
+    x: -dx * CONFIG.LAUNCH_POWER,
+    y: -dy * CONFIG.LAUNCH_POWER,
+  };
+}
+
+function onUp(e) {
+  if (stoneState !== 'aiming') return;
+  e.preventDefault();
+
+  const forks = getSlingForkPositions();
+  const center = forks.center;
+  const dx = stoneBody.position.x - center.x;
+  const dy = stoneBody.position.y - center.y;
+  const dist = Math.hypot(dx, dy);
+
+  // 拖拽距离太短，取消
+  if (dist < 15) {
+    Body.setPosition(stoneBody, { x: center.x, y: center.y });
+    Body.setVelocity(stoneBody, { x: 0, y: 0 });
+    stoneState = 'ready';
+    launchVel = null;
+    return;
+  }
+
+  // 发射！
+  stoneState = 'flying';
+  flyStartFrame = frameCount;
+  // 石头是动态的，直接设置速度即可
+  Body.setVelocity(stoneBody, launchVel);
+  launchVel = null;
+}
+
+// 事件监听
+canvas.addEventListener('mousedown', onDown);
+canvas.addEventListener('mousemove', onMove);
+canvas.addEventListener('mouseup', onUp);
+canvas.addEventListener('mouseleave', onUp);
+canvas.addEventListener('touchstart', onDown, { passive: false });
+canvas.addEventListener('touchmove', onMove, { passive: false });
+canvas.addEventListener('touchend', onUp);
+
+// ==================== 碰撞处理 ====================
+function setupCollisionHandler() {
+  Events.on(engine, 'collisionStart', (event) => {
+    event.pairs.forEach(pair => {
+      const a = pair.bodyA;
+      const b = pair.bodyB;
+
+      // 找出石头和箱子
+      let stone = null, box = null;
+      if (a.label === 'stone' && b.label === 'box') { stone = a; box = b; }
+      if (b.label === 'stone' && a.label === 'box') { stone = b; box = a; }
+
+      if (!stone || !box) return;
+      if (stoneState !== 'flying') return;
+
+      const boxData = boxDataMap.get(box.id);
+      if (!boxData || boxData.destroyed) return;
+
+      // 计算碰撞速度（箱子静态，直接用石头速度）
+      const speed = Math.hypot(stone.velocity.x, stone.velocity.y);
+
+      if (speed >= CONFIG.BREAK_THRESHOLD) {
+        // 延迟销毁，避免在碰撞事件循环中直接移除物体
+        if (!boxesToDestroy.includes(box)) {
+          boxesToDestroy.push(box);
+        }
+      }
+    });
+  });
+}
+
+// ==================== 摧毁箱子 ====================
+function destroyBox(box, boxData) {
+  boxData.destroyed = true;
+
+  // 粒子爆炸
+  spawnParticles(box.position.x, box.position.y, boxData.color);
+
+  // 漂浮词汇
+  floatingWords.push({
+    text: boxData.word,
+    x: box.position.x,
+    y: box.position.y,
+    life: 1.5,
+    vy: -1.2,
+  });
+
+  // 记录词汇用于消息
+  pendingWords.push(boxData.word);
+  pendingTimer = 0.5; // 0.5秒内连续击中会合并
+
+  // 加入已收集列表
+  collectedWords.push(boxData.word);
+  updateCollectedBar();
+
+  // 移除箱子
+  Composite.remove(engine.world, box);
+  boxDataMap.delete(box.id);
+}
+
+// ==================== 粒子系统 ====================
+function spawnParticles(x, y, color) {
+  const count = 10 + Math.floor(Math.random() * 6);
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 2 + Math.random() * 6;
+    const size = 3 + Math.random() * 5;
+    const p = Bodies.rectangle(x, y, size, size, {
+      label: 'particle',
+      isStatic: false,
+      friction: 0.1,
+      restitution: 0.4,
+      density: 0.001,
+    });
+    Body.setVelocity(p, {
+      x: Math.cos(angle) * speed,
+      y: Math.sin(angle) * speed - 3,
+    });
+    Body.setAngularVelocity(p, (Math.random() - 0.5) * 0.3);
+    Composite.add(engine.world, p);
+    particles.push({ body: p, life: 1.0 + Math.random() * 0.6, color });
+  }
+}
+
+function cleanupParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].life -= dt;
+    if (particles[i].life <= 0) {
+      Composite.remove(engine.world, particles[i].body);
+      particles.splice(i, 1);
+    }
+  }
+}
+
+// ==================== 消息系统 ====================
+function updateMessage(dt) {
+  // 处理等待合并的消息
+  if (pendingWords.length > 0 && stoneState === 'flying') {
+    pendingTimer -= dt;
+    if (pendingTimer <= 0) {
+      const words = [...new Set(pendingWords)]; // 去重
+      const text = '恭喜你收获了' + words.join('、') + '！';
+      activeMessage = { text, timer: 2.8, maxTimer: 2.8 };
+      pendingWords = [];
+    }
+  }
+
+  // 当前消息计时
+  if (activeMessage) {
+    activeMessage.timer -= dt;
+    if (activeMessage.timer <= 0) {
+      activeMessage = null;
+    }
+  }
+
+  // 漂浮词汇
+  for (let i = floatingWords.length - 1; i >= 0; i--) {
+    floatingWords[i].life -= dt;
+    floatingWords[i].y += floatingWords[i].vy;
+    if (floatingWords[i].life <= 0) {
+      floatingWords.splice(i, 1);
+    }
+  }
+}
+
+// ==================== 更新 HUD ====================
+function updateHUD() {
+  // HUD 仅显示重置按钮，无需动态更新
+}
+
+function updateCollectedBar() {
+  const bar = document.getElementById('collected-bar');
+  let html = '';
+  collectedWords.forEach(w => {
+    html += `<span class="collected-tag">✨ ${w}</span>`;
+  });
+  bar.innerHTML = html;
+}
+
+// ==================== 游戏更新逻辑 ====================
+function updateGame() {
+  const dt = 1 / 60;
+  const L = getLayout();
+
+  // 运行物理
+  Engine.update(engine, 1000 / 60);
+  frameCount++;
+
+  // 在 ready/aiming 状态下手动固定石头位置（因为它不是静态物体）
+  if (stoneBody && (stoneState === 'ready' || stoneState === 'aiming')) {
+    const forks = getSlingForkPositions();
+    if (stoneState === 'ready') {
+      Body.setPosition(stoneBody, { x: forks.center.x, y: forks.center.y });
+    }
+    // aiming 时位置由 onMove 设置，这里只清零速度防止下落
+    Body.setVelocity(stoneBody, { x: 0, y: 0 });
+  }
+
+  // 清理粒子
+  cleanupParticles(dt);
+
+  // 处理延迟销毁队列（在物理更新后、碰撞事件循环外）
+  if (boxesToDestroy.length > 0) {
+    boxesToDestroy.forEach(box => {
+      const boxData = boxDataMap.get(box.id);
+      if (boxData && !boxData.destroyed) {
+        destroyBox(box, boxData);
+      }
+    });
+    boxesToDestroy = [];
+  }
+
+  // 更新消息
+  updateMessage(dt);
+
+  // 石头飞行状态检查
+  if (stoneState === 'flying' && stoneBody) {
+    // 记录轨迹
+    stoneTrail.push({ x: stoneBody.position.x, y: stoneBody.position.y, life: 0.5 });
+    if (stoneTrail.length > 30) stoneTrail.shift();
+
+    // 更新轨迹生命
+    for (let i = stoneTrail.length - 1; i >= 0; i--) {
+      stoneTrail[i].life -= dt;
+      if (stoneTrail[i].life <= 0) stoneTrail.splice(i, 1);
+    }
+
+    const vel = stoneBody.velocity;
+    const speed = Math.hypot(vel.x, vel.y);
+    const pos = stoneBody.position;
+
+    // 检查是否已落地（速度极低 且 在地面附近）
+    if (speed < 0.25 && pos.y > L.groundY - 25 && frameCount > 5) {
+      landedFrames++;
+    } else {
+      landedFrames = 0;
+    }
+
+    // 出界检查
+    const outOfBounds =
+      pos.x < -120 || pos.x > L.W + 120 ||
+      pos.y > L.H + 200 ||
+      pos.y < -300;
+
+    // 超时检查（5秒）
+    const tooLong = (frameCount - flyStartFrame) > 60 * 5;
+
+    if (landedFrames > 50 || outOfBounds || tooLong) {
+      stoneState = 'landed';
+      landedFrames = 0;
+      cooldownTimer = 0.8;
+      // 如果还有未展示的消息，立即展示
+      if (pendingWords.length > 0) {
+        const words = [...new Set(pendingWords)];
+        activeMessage = { text: '恭喜你收获了' + words.join('、') + '！', timer: 2.8, maxTimer: 2.8 };
+        pendingWords = [];
+      }
+    }
+  }
+
+  // 冷却后生成新石头
+  if (stoneState === 'landed') {
+    cooldownTimer -= dt;
+    if (cooldownTimer <= 0) {
+      // 检查是否所有箱子都被打中了——刷新新一批箱子
+      if (collectedWords.length >= BOX_COUNT) {
+        refreshBoxes();
+        collectedWords = [];
+        updateCollectedBar();
+      }
+      // 无限石头，继续发射
+      createStone();
+    }
+  }
+}
+
+// ==================== 刷新箱子（全部打中后自动生成新的一批） ====================
+function refreshBoxes() {
+  // 清理残留
+  boxDataMap.forEach((data, id) => {
+    if (!data.destroyed) {
+      const body = engine.world.bodies.find(b => b.id === id);
+      if (body) Composite.remove(engine.world, body);
+    }
+  });
+  boxDataMap.clear();
+  createBoxes();
+  activeMessage = { text: '🎉 全部收获！刷新新箱子！🎉', timer: 2.5, maxTimer: 2.5 };
+}
+
+// ==================== 渲染 ====================
+function drawBackground() {
+  const L = getLayout();
+  const W = L.W, H = L.H;
+
+  // 天空渐变（暖色日出风）
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, L.groundY);
+  skyGrad.addColorStop(0, '#7EB8DA');
+  skyGrad.addColorStop(0.5, '#B8D4E8');
+  skyGrad.addColorStop(0.85, '#F5D5B8');
+  skyGrad.addColorStop(1, '#E8C89E');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, L.groundY);
+
+  // 太阳
+  const sunX = W * 0.78;
+  const sunY = H * 0.18;
+  const sunR = Math.min(W, H) * 0.08;
+  const sunGrad = ctx.createRadialGradient(sunX, sunY, sunR * 0.2, sunX, sunY, sunR * 1.6);
+  sunGrad.addColorStop(0, 'rgba(255,244,220,0.95)');
+  sunGrad.addColorStop(0.3, 'rgba(255,220,170,0.6)');
+  sunGrad.addColorStop(0.7, 'rgba(255,200,140,0.15)');
+  sunGrad.addColorStop(1, 'rgba(255,180,120,0)');
+  ctx.fillStyle = sunGrad;
+  ctx.beginPath();
+  ctx.arc(sunX, sunY, sunR * 1.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 云朵
+  drawCloud(W * 0.30, H * 0.12, 0.8);
+  drawCloud(W * 0.50, H * 0.08, 1.1);
+  drawCloud(W * 0.72, H * 0.16, 0.65);
+  drawCloud(W * 0.88, H * 0.11, 0.9);
+
+  // 远山
+  ctx.fillStyle = '#B5C9A0';
+  ctx.beginPath();
+  ctx.moveTo(0, L.groundY);
+  ctx.quadraticCurveTo(W * 0.25, L.groundY - H * 0.12, W * 0.45, L.groundY);
+  ctx.quadraticCurveTo(W * 0.60, L.groundY - H * 0.08, W * 0.75, L.groundY);
+  ctx.quadraticCurveTo(W * 0.88, L.groundY - H * 0.06, W, L.groundY);
+  ctx.lineTo(W, L.groundY);
+  ctx.fill();
+
+  // 地面
+  ctx.fillStyle = '#7CB342';
+  ctx.fillRect(0, L.groundY - 4, W, H - L.groundY + 4);
+
+  // 草皮纹理
+  ctx.fillStyle = '#6A9F33';
+  for (let i = 0; i < W; i += 18) {
+    const h = 6 + Math.sin(i * 0.3 + frameCount * 0.02) * 3;
+    ctx.fillRect(i, L.groundY - h, 3, h + 2);
+  }
+
+  // 泥土地面
+  ctx.fillStyle = '#8B7355';
+  ctx.fillRect(0, L.groundY + 8, W, H - L.groundY);
+}
+
+function drawCloud(x, y, scale) {
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.beginPath();
+  const r = 28 * scale;
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.9, y - r * 0.3, r * 0.8, 0, Math.PI * 2);
+  ctx.arc(x - r * 0.7, y + r * 0.1, r * 0.7, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.4, y + r * 0.2, r * 0.65, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawSlingshot() {
+  const L = getLayout();
+  const forks = getSlingForkPositions();
+  const baseX = L.slingX;
+
+  ctx.save();
+
+  // 立柱 — 从弹弓顶部一直延伸到地面
+  const postTop = forks.center.y + 20;
+  const postBottom = L.groundY;   // 地面线
+  const postGrad = ctx.createLinearGradient(baseX - 8, 0, baseX + 8, 0);
+  postGrad.addColorStop(0, '#6B3A2A');
+  postGrad.addColorStop(0.3, '#8B5A3C');
+  postGrad.addColorStop(0.5, '#A06B4A');
+  postGrad.addColorStop(0.7, '#8B5A3C');
+  postGrad.addColorStop(1, '#5C2D1F');
+  ctx.fillStyle = postGrad;
+  ctx.fillRect(baseX - 10, postTop, 20, postBottom - postTop);
+
+  // 地面底座
+  ctx.fillStyle = '#5C3A1E';
+  ctx.beginPath();
+  ctx.ellipse(baseX, L.groundY, 18, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 左叉
+  ctx.strokeStyle = '#7B4A32';
+  ctx.lineWidth = 9;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(baseX - 8, forks.center.y + 25);
+  ctx.lineTo(forks.left.x, forks.left.y);
+  ctx.stroke();
+
+  // 右叉
+  ctx.beginPath();
+  ctx.moveTo(baseX + 8, forks.center.y + 25);
+  ctx.lineTo(forks.right.x, forks.right.y);
+  ctx.stroke();
+
+  // 叉尖高光
+  ctx.fillStyle = '#C48860';
+  ctx.beginPath();
+  ctx.arc(forks.left.x, forks.left.y, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(forks.right.x, forks.right.y, 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawElasticBands() {
+  if (stoneState !== 'aiming' || !stoneBody) return;
+  const forks = getSlingForkPositions();
+  const sx = stoneBody.position.x;
+  const sy = stoneBody.position.y;
+
+  ctx.save();
+  ctx.strokeStyle = '#C44B3A';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+
+  // 左弹力带
+  ctx.beginPath();
+  ctx.moveTo(forks.left.x, forks.left.y);
+  ctx.lineTo(sx - 10, sy);
+  ctx.stroke();
+
+  // 右弹力带
+  ctx.beginPath();
+  ctx.moveTo(forks.right.x, forks.right.y);
+  ctx.lineTo(sx + 10, sy);
+  ctx.stroke();
+
+  // 弹力带包裹石头
+  ctx.strokeStyle = '#A83828';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 20, -0.6, Math.PI + 0.6);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawTrajectoryPreview() {
+  if (stoneState !== 'aiming' || !stoneBody || !launchVel) return;
+  const sx = stoneBody.position.x;
+  const sy = stoneBody.position.y;
+  // Matter.js 中有效重力加速度：gravity.y * gravity.scale * 3600
+  // 3600 = 60² (帧率²)，因为速度单位是 px/frame
+  const g = CONFIG.GRAVITY_Y * CONFIG.GRAVITY_SCALE * 3600;
+  const vx = launchVel.x;
+  const vy = launchVel.y;
+
+  ctx.save();
+  for (let i = 0; i < 18; i++) {
+    const t = (i + 1) * 0.065; // 秒
+    const px = sx + vx * t;
+    const py = sy + vy * t + 0.5 * g * t * t;
+    const alpha = 1 - i / 18;
+    const r = 3 - i * 0.14;
+    ctx.fillStyle = `rgba(255,255,255,${alpha * 0.55})`;
+    ctx.beginPath();
+    ctx.arc(px, py, Math.max(r, 1.2), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawStone() {
+  if (!stoneBody) return;
+  const sx = stoneBody.position.x;
+  const sy = stoneBody.position.y;
+
+  // 轨迹
+  if (stoneState === 'flying') {
+    ctx.save();
+    for (let i = 0; i < stoneTrail.length; i++) {
+      const t = stoneTrail[i];
+      const alpha = t.life / 0.5;
+      ctx.fillStyle = `rgba(160,160,160,${alpha * 0.5})`;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, 5 * alpha, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 石头本体
+  ctx.save();
+  const stoneGrad = ctx.createRadialGradient(sx - 4, sy - 5, 3, sx, sy, 20);
+  stoneGrad.addColorStop(0, '#C0C0C0');
+  stoneGrad.addColorStop(0.5, '#909090');
+  stoneGrad.addColorStop(1, '#585858');
+  ctx.fillStyle = stoneGrad;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 18, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 高光
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.beginPath();
+  ctx.arc(sx - 5, sy - 6, 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 边框
+  ctx.strokeStyle = '#484848';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 18, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawBoxes() {
+  boxDataMap.forEach((data, id) => {
+    const body = engine.world.bodies.find(b => b.id === id);
+    if (!body || data.destroyed) return;
+
+    const x = body.position.x;
+    const y = body.position.y;
+    const angle = body.angle;
+    const L = getLayout();
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+
+    const hw = L.boxW / 2;
+    const hh = L.boxH / 2;
+
+    // 箱子阴影
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(-hw + 2, -hh + 2, L.boxW, L.boxH);
+
+    // 箱子主体
+    const boxGrad = ctx.createLinearGradient(-hw, -hh, hw, hh);
+    boxGrad.addColorStop(0, data.color);
+    boxGrad.addColorStop(0.5, lightenColor(data.color, 15));
+    boxGrad.addColorStop(1, darkenColor(data.color, 20));
+    ctx.fillStyle = boxGrad;
+    roundRect(-hw, -hh, L.boxW, L.boxH, 5);
+    ctx.fill();
+
+    // 木纹线
+    ctx.strokeStyle = darkenColor(data.color, 30);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 8, -hh + 11);
+    ctx.lineTo(hw - 8, -hh + 11);
+    ctx.stroke();
+
+    // 边框
+    ctx.strokeStyle = darkenColor(data.color, 40);
+    ctx.lineWidth = 2;
+    roundRect(-hw, -hh, L.boxW, L.boxH, 5);
+    ctx.stroke();
+
+    // "?" 标记
+    ctx.fillStyle = '#FFF';
+    ctx.font = 'bold 20px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.3)';
+    ctx.shadowBlur = 2;
+    ctx.fillText('？', 0, -1);
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+  });
+}
+
+function drawParticles() {
+  ctx.save();
+  particles.forEach(p => {
+    const x = p.body.position.x;
+    const y = p.body.position.y;
+    const alpha = Math.min(1, p.life);
+    ctx.fillStyle = p.color.replace(')', `, ${alpha})`).replace('rgb', 'rgba');
+    if (p.color.startsWith('#')) {
+      ctx.fillStyle = hexToRgba(p.color, alpha);
+    }
+    ctx.fillRect(x - 2, y - 2, 4, 4);
+  });
+  ctx.restore();
+}
+
+function drawFloatingWords() {
+  ctx.save();
+  floatingWords.forEach(fw => {
+    const alpha = Math.min(1, fw.life / 0.5);
+    const scale = 1 + (1.5 - fw.life) * 0.5;
+    ctx.fillStyle = `rgba(255,215,0,${alpha})`;
+    ctx.font = `bold ${Math.floor(22 * scale)}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.4)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(fw.text, fw.x, fw.y);
+  });
+  ctx.restore();
+}
+
+function drawCenterMessage() {
+  if (!activeMessage) return;
+  const L = getLayout();
+  const alpha = activeMessage.timer > 0.5 ? 1 :
+    activeMessage.timer > 0 ? activeMessage.timer / 0.5 : 0;
+  const scaleIn = activeMessage.maxTimer - activeMessage.timer;
+  const scale = scaleIn < 0.3 ? scaleIn / 0.3 : 1;
+
+  if (alpha <= 0) return;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(L.W / 2, L.H * 0.38);
+  ctx.scale(scale, scale);
+
+  // 先设置字体才能正确测量文字宽度
+  ctx.font = 'bold 28px "PingFang SC","Microsoft YaHei",sans-serif';
+
+  // 背景面板
+  const textWidth = ctx.measureText(activeMessage.text).width;
+  const pw = Math.min(textWidth + 60, L.W * 0.85);
+  const ph = 70;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  roundRect(-pw / 2, -ph / 2, pw, ph, 18);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255,215,0,0.5)';
+  ctx.lineWidth = 2;
+  roundRect(-pw / 2, -ph / 2, pw, ph, 18);
+  ctx.stroke();
+
+  // 文字
+  ctx.fillStyle = '#FFD700';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(255,180,0,0.6)';
+  ctx.shadowBlur = 10;
+  ctx.fillText(activeMessage.text, 0, 0);
+
+  ctx.restore();
+}
+
+// ==================== 绘制 5×5 网格背景（透明不可见，仅用于箱子定位） ====================
+function drawGridBoard() {
+  // 网格不可见 — 箱子悬浮在空中，玩家凭感觉投石
+}
+
+function drawAimHint() {
+  if (stoneState !== 'ready' || !stoneBody) return;
+  const sx = stoneBody.position.x;
+  const sy = stoneBody.position.y;
+
+  // 脉动提示圈
+  const pulse = 0.7 + Math.sin(Date.now() * 0.004) * 0.3;
+  ctx.save();
+  ctx.strokeStyle = `rgba(255,255,255,${0.5 * pulse})`;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]);
+  ctx.beginPath();
+  ctx.arc(sx, sy, 35, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+// ==================== 渲染主函数 ====================
+function render() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  drawBackground();
+  drawGridBoard();
+  drawBoxes();
+  drawSlingshot();
+  drawTrajectoryPreview();
+  drawElasticBands();
+  drawStone();
+  drawParticles();
+  drawFloatingWords();
+  drawAimHint();
+  drawCenterMessage();
+}
+
+// ==================== 游戏循环 ====================
+function gameLoop() {
+  updateGame();
+  render();
+  requestAnimationFrame(gameLoop);
+}
+
+// ==================== 重置游戏 ====================
+function resetGame() {
+  // 清理旧世界
+  if (engine) {
+    const allBodies = [...engine.world.bodies];
+    allBodies.forEach(b => {
+      if (b.label !== 'ground') {
+        Composite.remove(engine.world, b);
+      }
+    });
+  }
+
+  // 重置状态
+  boxDataMap.clear();
+  particles = [];
+  floatingWords = [];
+  pendingWords = [];
+  pendingTimer = 0;
+  activeMessage = null;
+  collectedWords = [];
+  stoneBody = null;
+  stoneState = 'ready';
+  landedFrames = 0;
+  cooldownTimer = 0;
+  stoneTrail = [];
+  frameCount = 0;
+  flyStartFrame = 0;
+  launchVel = null;
+  boxesToDestroy = [];
+
+  // 重建（如果还没创建世界）
+  if (!engine) {
+    createWorld();
+  }
+
+  // 创建箱子和石头
+  createBoxes();
+  createStone();
+
+  // 更新UI
+  updateHUD();
+  updateCollectedBar();
+}
+
+// ==================== 工具函数 ====================
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}
+
+function lightenColor(hex, percent) {
+  const num = parseInt(hex.replace('#', ''), 16);
+  const r = Math.min(255, (num >> 16) + percent);
+  const g = Math.min(255, ((num >> 8) & 0x00FF) + percent);
+  const b = Math.min(255, (num & 0x0000FF) + percent);
+  return `rgb(${r},${g},${b})`;
+}
+
+function darkenColor(hex, percent) {
+  const num = parseInt(hex.replace('#', ''), 16);
+  const r = Math.max(0, (num >> 16) - percent);
+  const g = Math.max(0, ((num >> 8) & 0x00FF) - percent);
+  const b = Math.max(0, (num & 0x0000FF) - percent);
+  return `rgb(${r},${g},${b})`;
+}
+
+function hexToRgba(hex, alpha) {
+  const num = parseInt(hex.replace('#', ''), 16);
+  const r = (num >> 16) & 0xFF;
+  const g = (num >> 8) & 0xFF;
+  const b = num & 0xFF;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ==================== 启动 ====================
+function init() {
+  resizeCanvas();
+  createWorld();
+  createBoxes();
+  createStone();
+  updateHUD();
+  updateCollectedBar();
+  gameLoop();
+}
+
+// 等待 Matter.js 加载完成后启动
+window.addEventListener('load', init);
+
+// 导出 resetGame 到全局（给按钮用）
+window.resetGame = resetGame;
+</script>
+</body>
+</html>
